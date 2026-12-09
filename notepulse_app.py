@@ -12,6 +12,7 @@
 """
 import ctypes
 import json
+import math
 import os
 import queue
 import sys
@@ -24,12 +25,23 @@ import notepulse_md as md
 
 IS_WINDOWS = sys.platform == "win32"
 
-T = {
-    "bg": "#1E1E1E", "title_bg": "#2A2A2A", "fg": "#FFFFFF", "fg_dim": "#9A9A9A", "text": "#F0F0F0",
-    "sep": "#383838", "accent": "#F0B429", "accent_hi": "#F5C95A", "muted": "#5A5A5A", "hover": "#363636",
-    "done": "#8A8A8A", "quote": "#B8B8B8", "qbar": "#5A5A5A", "code_bg": "#2E2E2E", "block_bg": "#262626",
-    "toggle_bd": "#444444", "sel": "#4A4A4A", "toast": "#3A3A3A", "link": "#7FB2FF", "on_accent": "#1E1E1E",
+THEMES = {
+    "dark": {
+        "bg": "#1E1E1E", "title_bg": "#2A2A2A", "fg": "#FFFFFF", "fg_dim": "#9A9A9A", "text": "#F0F0F0",
+        "sep": "#383838", "accent": "#F0B429", "accent_hi": "#F5C95A", "muted": "#5A5A5A", "hover": "#363636",
+        "done": "#8A8A8A", "quote": "#B8B8B8", "qbar": "#5A5A5A", "code_bg": "#2E2E2E", "block_bg": "#262626",
+        "toggle_bd": "#444444", "sel": "#4A4A4A", "toast": "#3A3A3A", "link": "#7FB2FF", "on_accent": "#1E1E1E",
+        "tbl_bd": "#3C3C3C", "tbl_hd": "#2A2A2A", "tbl_alt": "#242424", "tab_glow": "#F4F5F2",
+    },
+    "light": {
+        "bg": "#FAFAFA", "title_bg": "#EFEFEF", "fg": "#181818", "fg_dim": "#666666", "text": "#242424",
+        "sep": "#D4D4D4", "accent": "#D99200", "accent_hi": "#B45309", "muted": "#AAAAAA", "hover": "#E2E2E2",
+        "done": "#999999", "quote": "#555555", "qbar": "#B8B8B8", "code_bg": "#EAEAEA", "block_bg": "#F2F2F2",
+        "toggle_bd": "#CCCCCC", "sel": "#FDE68A", "toast": "#E8E8E8", "link": "#1D6CE0", "on_accent": "#FFFFFF",
+        "tbl_bd": "#D8D8D8", "tbl_hd": "#EFEFEF", "tbl_alt": "#F5F5F5", "tab_glow": "#D99200",
+    },
 }
+T = dict(THEMES["dark"])
 UI = "Microsoft YaHei UI"
 MONO = "Consolas"
 ICON = "Segoe MDL2 Assets"
@@ -58,7 +70,6 @@ DOCK_MORPH = True
 MORPH_EXPAND_MS = 380
 MORPH_COLLAPSE_MS = 320
 MORPH_GAP_MS = 0          # 帧间不再等：DwmFlush 已对齐刷新，after(1) 还会多等 1–2 ms
-TAB_GLOW = "#F4F5F2"
 TAB_H = 22
 TAB_TEXT = "NOTE"
 HOTKEY_TEXT = "左Ctrl+左Alt+N"
@@ -112,7 +123,7 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 NOTE_PATH = os.path.join(CONFIG_DIR, "note.md")
 DEFAULT_CFG = {
     "pos_x": None, "pos_y": None, "width": None, "height": None, "always_on_top": True,
-    "dock_edge": None, "font_size": 12, "mode": "src",
+    "dock_edge": None, "font_size": 12, "mode": "src", "theme": "dark",
 }
 
 
@@ -198,6 +209,49 @@ def ease_io(x):
     return 4 * x ** 3 if x < 0.5 else 1 - (-2 * x + 2) ** 3 / 2
 
 
+def calc_col_widths(nat_widths, avail_w, min_col_w):
+    """按自然宽与可用宽计算表格各列像素宽，总和不超过 avail_w（缩放时等于 avail_w）。"""
+    if not nat_widths:
+        return []
+    n = len(nat_widths)
+    avail_w = max(n, int(avail_w))
+    if sum(nat_widths) <= avail_w:
+        res = [max(min_col_w, w) for w in nat_widths]
+        if sum(res) <= avail_w:
+            return res
+    lo = [min(w, max(min_col_w, avail_w // (n * 2))) for w in nat_widths]
+    if sum(lo) > avail_w:
+        base, extra = divmod(avail_w, n)
+        return [base + (1 if i < extra else 0) for i in range(n)]
+    widths = list(lo)
+    rem = avail_w - sum(widths)
+    while rem > 0:
+        cands = [c for c in range(n) if widths[c] < nat_widths[c]]
+        if not cands:
+            break
+        weights = [(nat_widths[c] - lo[c]) ** 0.7 for c in cands]
+        total_w = sum(weights)
+        if total_w <= 0:
+            break
+        used = 0
+        for c, wt in zip(cands, weights):
+            add = min(nat_widths[c] - widths[c], int(rem * wt / total_w))
+            widths[c] += add
+            used += add
+        rem -= used
+        if used == 0:
+            for c, _ in sorted(zip(cands, weights), key=lambda x: -x[1]):
+                if rem <= 0:
+                    break
+                if widths[c] < nat_widths[c]:
+                    widths[c] += 1
+                    rem -= 1
+    if rem > 0:
+        widest = max(range(n), key=lambda c: nat_widths[c])
+        widths[widest] += rem
+    return widths
+
+
 # ---------- 配置与笔记 ----------
 def load_config():
     cfg = dict(DEFAULT_CFG)
@@ -210,6 +264,8 @@ def load_config():
         cfg["dock_edge"] = None
     if cfg.get("mode") not in ("src", "md"):
         cfg["mode"] = "src"
+    if cfg.get("theme") not in THEMES:
+        cfg["theme"] = "dark"
     cfg["font_size"] = clamp_fs(cfg.get("font_size"))
     return cfg
 
@@ -288,6 +344,9 @@ class Hotkey(threading.Thread):
 class App:
     def __init__(self):
         self.cfg = load_config()
+        self.theme = self.cfg["theme"]
+        T.clear()
+        T.update(THEMES[self.theme])
         self.root = tk.Tk()
         self.root.title("NotePulse")
         self.root.configure(bg=T["sep"])
@@ -314,9 +373,13 @@ class App:
         self._hover_since = self._leave_since = None
         self._pop_until = 0.0
         self._prev_fg = None
-        self._save_job = self._toast_job = None
+        self._save_job = self._toast_job = self._size_job = None
         self._rmap = []                 # MD 视图第 n 行（0 起）→ 源码行号
         self._hr = []
+        self._tables = []
+        self._last_md_w = 0
+        self._act_btns = []
+        self._rz_frames = []
 
         self._make_fonts()
         self._build()
@@ -390,16 +453,21 @@ class App:
         self.btn_close = self._tbtn(bar, "", self.close)
         self.btn_min = self._tbtn(bar, "", self.minimize)
         self.btn_pin = self._tbtn(bar, "", self.toggle_pin)
+        self.btn_theme = self._tbtn(bar, "\ue706" if self.theme == "dark" else "\ue708", self.toggle_theme)
+        self.btn_theme.bind("<Enter>", lambda e: self._tip_later(
+            self.btn_theme, "切换浅色" if self.theme == "dark" else "切换深色"), add="+")
+        self.btn_theme.bind("<Leave>", lambda e: self._tip_hide(), add="+")
+        self.btn_theme.bind("<Button-1>", lambda e: self._tip_hide(), add="+")
         self._refresh_pin()
         for w in (bar,):
             w.bind("<Button-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
             w.bind("<ButtonRelease-1>", self._drag_end)
 
-        bottom = tk.Frame(body, bg=T["bg"], height=P(BOTTOM_H))
+        self.bottom = bottom = tk.Frame(body, bg=T["bg"], height=P(BOTTOM_H))
         bottom.pack(fill="x", side="bottom")
         bottom.pack_propagate(False)
-        tg = tk.Frame(bottom, bg=T["title_bg"], highlightthickness=1, highlightbackground=T["toggle_bd"])
+        self.tg = tg = tk.Frame(bottom, bg=T["title_bg"], highlightthickness=1, highlightbackground=T["toggle_bd"])
         tg.pack(side="left", padx=(P(8), 0), pady=(0, P(6)))
         self.tg_src = tk.Label(tg, text="源码", font=(UI, 9, "bold"), padx=P(9), pady=P(1), cursor="hand2")
         self.tg_md = tk.Label(tg, text="MD", font=(UI, 9, "bold"), padx=P(9), pady=P(1), cursor="hand2")
@@ -407,11 +475,9 @@ class App:
         self.tg_md.pack(side="left", padx=P(1), pady=P(1))
         self.tg_src.bind("<Button-1>", lambda e: self._set_mode("src", focus=True))
         self.tg_md.bind("<Button-1>", lambda e: self._set_mode("md"))
-        grip = tk.Canvas(bottom, width=self.S(10), height=self.S(10), bg=T["bg"], highlightthickness=0, bd=0)
+        self.grip = grip = tk.Canvas(bottom, width=self.S(10), height=self.S(10), bg=T["bg"], highlightthickness=0, bd=0)
         grip.pack(side="right", anchor="se", padx=P(2), pady=P(2))
-        g = self.S(10)
-        grip.create_line(g - 1, g * 0.35, g * 0.35, g - 1, fill=T["muted"], width=max(1, self.S(1)))
-        grip.create_line(g - 1, g * 0.7, g * 0.7, g - 1, fill=T["muted"], width=max(1, self.S(1)))
+        self._draw_grip()
 
         self.area = area = tk.Frame(body, bg=T["bg"])
         area.pack(fill="both", expand=True)
@@ -432,7 +498,7 @@ class App:
         self.mdv.bind("<Double-Button-1>", self._md_dblclick)
         self.mdv.bind("<<Undo>>", lambda e: self._md_undo("edit_undo"))     # MD 模式下 Ctrl+Z / Ctrl+Y 作用于源码
         self.mdv.bind("<<Redo>>", lambda e: self._md_undo("edit_redo"))
-        self.mdv.bind("<Configure>", lambda e: self._size_hr())
+        self.mdv.bind("<Configure>", self._on_md_configure)
         self.mdv.tag_bind("box", "<Button-1>", self._md_box_click)
         self.mdv.tag_bind("box", "<Enter>", lambda e: self.mdv.config(cursor="hand2"))
         self.mdv.tag_bind("box", "<Leave>", lambda e: self.mdv.config(cursor="arrow"))
@@ -458,6 +524,7 @@ class App:
             z.bind("<Button-1>", lambda e, d=d: self._rs_start(e, d))
             z.bind("<B1-Motion>", self._rs_move)
             z.bind("<ButtonRelease-1>", self._rs_end)
+            self._rz_frames.append((z, d in ("n", "nw", "ne")))
         grip.configure(cursor="size_nw_se")
         grip.bind("<Button-1>", lambda e: self._rs_start(e, "se"))
         grip.bind("<B1-Motion>", self._rs_move)
@@ -471,6 +538,13 @@ class App:
         ic.bind("<Enter>", lambda e: (ic.config(bg=T["hover"]), self._tip_later(ic, label)))
         ic.bind("<Leave>", lambda e: (ic.config(bg=T["title_bg"]), self._tip_hide()))
         ic.bind("<ButtonRelease-1>", lambda e: (self._tip_hide(), cmd()))
+        self._act_btns.append(ic)
+
+    def _draw_grip(self):
+        g = self.S(10)
+        self.grip.delete("all")
+        self.grip.create_line(g - 1, g * 0.35, g * 0.35, g - 1, fill=T["muted"], width=max(1, self.S(1)))
+        self.grip.create_line(g - 1, g * 0.7, g * 0.7, g - 1, fill=T["muted"], width=max(1, self.S(1)))
 
     def _tip_later(self, w, text):
         self._tip_hide()
@@ -633,11 +707,14 @@ class App:
         self._edit(do)
 
     # ----- 源码 / MD 切换 -----
+    def _refresh_mode_btns(self):
+        on, off = {"bg": T["accent"], "fg": T["on_accent"]}, {"bg": T["title_bg"], "fg": T["quote"]}
+        self.tg_src.config(**(on if self.mode == "src" else off))
+        self.tg_md.config(**(on if self.mode == "md" else off))
+
     def _set_mode(self, mode, focus=False, save=True):
         self.mode = mode
-        on, off = {"bg": T["accent"], "fg": T["on_accent"]}, {"bg": T["title_bg"], "fg": T["quote"]}
-        self.tg_src.config(**(on if mode == "src" else off))
-        self.tg_md.config(**(on if mode == "md" else off))
+        self._refresh_mode_btns()
         if mode == "md":
             self._render_md()
             self.src.pack_forget()
@@ -653,6 +730,56 @@ class App:
             self.cfg["mode"] = mode
             save_config(self.cfg)
 
+    def toggle_theme(self):
+        self.theme = "light" if self.theme == "dark" else "dark"
+        self.cfg["theme"] = self.theme
+        save_config(self.cfg)
+        self._apply_theme()
+        self.flash("已切换浅色主题" if self.theme == "light" else "已切换深色主题")
+
+    def _apply_theme(self):
+        T.clear()
+        T.update(THEMES[self.theme])
+        self.root.configure(bg=T["sep"])
+        self.body.configure(bg=T["bg"])
+        self.bar.configure(bg=T["title_bg"])
+        self.bottom.configure(bg=T["bg"])
+        self.area.configure(bg=T["bg"])
+        self.tg.configure(bg=T["title_bg"], highlightbackground=T["toggle_bd"])
+        self.toast.configure(bg=T["toast"], fg=T["fg"])
+        for ic in self._act_btns:
+            ic.configure(bg=T["title_bg"], fg=T["accent"])
+        self.btn_theme.configure(text="\ue706" if self.theme == "dark" else "\ue708",
+                                 bg=T["title_bg"], fg=T["fg_dim"])
+        self.btn_pin.configure(bg=T["title_bg"])
+        self._refresh_pin()
+        for b in (self.btn_min, self.btn_close):
+            b.configure(bg=T["title_bg"], fg=T["fg_dim"])
+        self.grip.configure(bg=T["bg"])
+        self._draw_grip()
+        for z, is_top in self._rz_frames:
+            z.configure(bg=T["title_bg"] if is_top else T["bg"])
+        for w in (self.src, self.mdv):
+            w.configure(bg=T["bg"], fg=T["text"], insertbackground=T["accent"], selectbackground=T["sel"],
+                        selectforeground=T["fg"], inactiveselectbackground=T["sel"])
+        self._refresh_mode_btns()
+        self._setup_md_tags()
+        if self.mode == "md":
+            self._render_md(keep_view=True)
+        self.tab_win.configure(bg=T["title_bg"])
+        self.tab_cv.configure(bg=T["title_bg"])
+        self._update_tab()
+        self.morph_win.configure(bg=T["bg"])
+        self._painted.clear()
+
+    def _cfg_inline_tags(self, w):
+        w.tag_configure("b", font=self.f["b"], foreground=T["fg"])
+        w.tag_configure("i", font=self.f["i"])
+        w.tag_configure("code", font=self.f["code"], background=T["code_bg"], foreground=T["accent_hi"])
+        w.tag_configure("codec", background=T["code_bg"], foreground=T["accent_hi"])
+        w.tag_configure("s", overstrike=True)
+        w.tag_configure("link", foreground=T["link"], underline=True)
+
     def _setup_md_tags(self):
         v = self.mdv
         v.tag_configure("h1", font=self.f["h1"], foreground=T["fg"])
@@ -666,12 +793,7 @@ class App:
         v.tag_configure("done", foreground=T["done"], overstrike=True)
         v.tag_configure("pre", font=self.f["code"], background=T["block_bg"], lmargincolor=T["block_bg"],
                         rmargincolor=T["block_bg"])
-        v.tag_configure("b", font=self.f["b"], foreground=T["fg"])
-        v.tag_configure("i", font=self.f["i"])
-        v.tag_configure("code", font=self.f["code"], background=T["code_bg"], foreground=T["accent_hi"])
-        v.tag_configure("codec", background=T["code_bg"], foreground=T["accent_hi"])
-        v.tag_configure("s", overstrike=True)
-        v.tag_configure("link", foreground=T["link"], underline=True)
+        self._cfg_inline_tags(v)
         v.tag_raise("done")         # 已完成待办里的粗体 / 代码也要变灰加删除线
 
     def _render_md(self, keep_view=False):
@@ -681,7 +803,9 @@ class App:
         v.delete("1.0", "end")
         for w in self._hr:
             w.destroy()
-        self._hr, self._rmap = [], []
+        for tbl in self._tables:
+            tbl["frame"].destroy()
+        self._hr, self._tables, self._rmap = [], [], []
         fs_px = F["body"].metrics("linespace")
         v.tag_configure("h1", spacing1=round(fs_px * 0.5), spacing3=round(fs_px * 0.2))
         v.tag_configure("h2", spacing1=round(fs_px * 0.45), spacing3=round(fs_px * 0.15))
@@ -715,6 +839,12 @@ class App:
                 v.insert("end", "\n", ("blank",))
                 self._hr.append(fr)
                 continue
+            if k == "table":
+                tbl = self._build_table(b)
+                v.insert("end", " ", ("blank",))
+                v.window_create("end-1c", window=tbl, pady=S(4))
+                v.insert("end", "\n", ("blank",))
+                continue
             if k == "blank":
                 v.insert("end", "\n", ("blank",))
                 continue
@@ -740,15 +870,125 @@ class App:
         if v.get("end-2c") == "\n":
             v.delete("end-2c")
         v.configure(state="disabled")
-        self._size_hr()
+        self._size_md_widgets()
         if keep_view:
             v.yview_moveto(top)
 
-    def _size_hr(self):
-        if self._hr:
-            w = max(10, self.mdv.winfo_width() - 2 * self.S(10) - self.S(4))
-            for fr in self._hr:
-                fr.configure(width=w)
+    def _build_table(self, b):
+        S, F = self.S, self.f
+        tbl = tk.Frame(self.mdv, bg=T["tbl_bd"])
+        aligns = b["aligns"]
+        ncol = len(aligns)
+        all_rows = [(True, b["line"], b["headers"])] + [
+            (False, b["line"] + 2 + r, row) for r, row in enumerate(b["rows"])
+        ]
+        align_map = {"l": "left", "c": "center", "r": "right"}
+        nat = [0] * ncol
+        cells = []
+        px_pad = S(6)
+        py_pad = S(4)
+        for r_idx, (is_hdr, src_ln, row) in enumerate(all_rows):
+            bg = T["tbl_hd"] if is_hdr else (T["bg"] if r_idx % 2 == 1 else T["tbl_alt"])
+            fg = T["fg"] if is_hdr else T["text"]
+            base_font = F["b"] if is_hdr else F["body"]
+            for c_idx, segs in enumerate(row):
+                cell = tk.Text(
+                    tbl, bg=bg, fg=fg, font=base_font, wrap="char", relief="flat", bd=0,
+                    highlightthickness=0, cursor="arrow", width=1, height=1, padx=px_pad, pady=py_pad,
+                    spacing1=S(1), spacing3=S(1), selectbackground=T["sel"], selectforeground=T["fg"],
+                    inactiveselectbackground=T["sel"],
+                )
+                self._cfg_inline_tags(cell)
+                for code_al, j_name in align_map.items():
+                    cell.tag_configure("a" + code_al, justify=j_name)
+                al_tag = "a" + aligns[c_idx]
+                t_px = 0
+                for t, st in segs:
+                    tags = (al_tag,)
+                    if is_hdr:
+                        tags += tuple(("codec" if s == "code" else s) for s in st if s in ("code", "s", "link"))
+                        f_meas = F["code"] if "code" in st else F["b"]
+                    else:
+                        tags += tuple(st)
+                        f_meas = F["code"] if "code" in st else (
+                            F["b"] if "b" in st else (F["i"] if "i" in st else F["body"])
+                        )
+                    cell.insert("end-1c", t, tags)
+                    t_px += f_meas.measure(t)
+                if not segs:
+                    cell.insert("end-1c", "", (al_tag,))
+                else:
+                    cell.tag_add(al_tag, "1.0", "end")
+                cell.configure(state="disabled")
+                cell.grid(row=r_idx, column=c_idx, sticky="nsew",
+                          padx=(1 if c_idx == 0 else 0, 1), pady=(1 if r_idx == 0 else 0, 1))
+                cell.bind("<MouseWheel>", self._md_wheel)
+                cell.bind("<Control-MouseWheel>", self._on_zoom_wheel)
+                cell.bind("<Escape>", self._on_escape)
+                cell.bind("<Double-Button-1>", lambda e, ln=src_ln: self._md_jump_src(ln))
+                cell.bind("<<Undo>>", lambda e: self._md_undo("edit_undo"))
+                cell.bind("<<Redo>>", lambda e: self._md_undo("edit_redo"))
+                cell.bind("<Control-a>", self._md_select_all)
+                cell.bind("<Control-A>", self._md_select_all)
+                nat[c_idx] = max(nat[c_idx], t_px + 2 * px_pad + S(6))
+                cells.append((cell, c_idx, t_px))
+        tbl.bind("<MouseWheel>", self._md_wheel)
+        tbl.bind("<Control-MouseWheel>", self._on_zoom_wheel)
+        tbl.bind("<Escape>", self._on_escape)
+        self._tables.append({"frame": tbl, "nat": nat, "ncol": ncol, "cells": cells})
+        return tbl
+
+    def _md_wheel(self, e):
+        steps = int(-1 * (e.delta / 120))
+        if steps == 0 and e.delta != 0:
+            steps = -1 if e.delta > 0 else 1
+        self.mdv.yview_scroll(steps, "units")
+        return "break"
+
+    def _md_select_all(self, e=None):
+        self.mdv.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _md_avail_w(self):
+        w = self.mdv.winfo_width()
+        if w <= 20:
+            rw = self.root.winfo_width()
+            w = (rw - 2) if rw > 20 else self.S(DEFAULT_W)
+        return max(10, w - 2 * self.S(10) - self.S(4))
+
+    def _on_md_configure(self, e=None):
+        w = self.mdv.winfo_width()
+        if w <= 20 or w == self._last_md_w:
+            return
+        self._last_md_w = w
+        if self._size_job:
+            self.root.after_cancel(self._size_job)
+        self._size_job = self.root.after(30, self._size_md_widgets)
+
+    def _size_md_widgets(self):
+        self._size_job = None
+        w = self._md_avail_w()
+        if self.mdv.winfo_width() > 20:
+            self._last_md_w = self.mdv.winfo_width()
+        for fr in self._hr:
+            fr.configure(width=w)
+        if not self._tables:
+            return
+        pad_x = 2 * self.S(6)
+        min_col = self.S(40)
+        for info in self._tables:
+            tbl, nat, ncol = info["frame"], info["nat"], info["ncol"]
+            inner_avail = max(60, w - (ncol + 1))
+            col_w = calc_col_widths(nat, inner_avail, min_col)
+            for c, cw in enumerate(col_w):
+                tbl.grid_columnconfigure(c, minsize=cw, weight=0)
+            tbl.update_idletasks()
+            for cell, c_idx, t_px in info["cells"]:
+                res = cell.count("1.0", "end", "displaylines")
+                lines = res[0] if res and isinstance(res[0], int) and res[0] > 0 else 0
+                if lines <= 0:
+                    lines = max(1, math.ceil(t_px / max(1, col_w[c_idx] - pad_x)))
+                cell.configure(height=max(1, lines))
 
     def _md_line(self, e):
         n = int(self.mdv.index("@%d,%d" % (e.x, e.y)).split(".")[0]) - 1
@@ -777,15 +1017,17 @@ class App:
         self._render_md(keep_view=True)
         return "break"
 
-    def _md_dblclick(self, e):
-        ln = self._md_line(e)
-        if "box" in self.mdv.tag_names("@%d,%d" % (e.x, e.y)):
-            return "break"
+    def _md_jump_src(self, ln):
         self._set_mode("src", focus=True)
         if ln is not None:
             self.src.mark_set("insert", "%d.end" % (ln + 1))
             self.src.see("insert")
         return "break"
+
+    def _md_dblclick(self, e):
+        if "box" in self.mdv.tag_names("@%d,%d" % (e.x, e.y)):
+            return "break"
+        return self._md_jump_src(self._md_line(e))
 
     # ----- 队列（托盘、热键） -----
     def _poll(self):
@@ -930,7 +1172,7 @@ class App:
         self.cfg.update(width=w, height=h, pos_x=x, pos_y=y)
         save_config(self.cfg)
         if self.mode == "md":
-            self._size_hr()
+            self._size_md_widgets()
 
     def toggle_pin(self):
         self.cfg["always_on_top"] = not self.cfg["always_on_top"]
@@ -1274,7 +1516,7 @@ class App:
         if self._tab_glow:              # 鼠标停在标签上：亮一圈边，提示马上要展开
             g = max(1, round(S(1.5)))
             cv.create_rectangle(g / 2, g / 2, self.tab_w - g / 2, self.tab_h - g / 2,
-                                outline=TAB_GLOW, width=g)
+                                outline=T["tab_glow"], width=g)
         if self.text():
             cx = S(9) + F.measure(TAB_TEXT) + S(5) + r
             cv.create_oval(cx - r, cy - r, cx + r, cy + r, fill=T["accent"], width=0)

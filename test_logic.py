@@ -49,6 +49,9 @@ def test_toggle():
 def test_config():
     assert app.clamp_fs(3) == app.FS_MIN == 5 and app.clamp_fs(99) == app.FS_MAX == 28 and app.clamp_fs(12) == 12
     assert app.clamp_fs("x") == app.DEFAULT_CFG["font_size"]
+    assert set(app.THEMES.keys()) == {"dark", "light"}
+    assert set(app.THEMES["dark"].keys()) == set(app.THEMES["light"].keys())
+    assert app.DEFAULT_CFG["theme"] == "dark"
 
 
 def test_dock():
@@ -68,6 +71,31 @@ def test_resize():
     assert app.resize_geom(g, "nw", 50, 20, 100, 80) == (150, 120, 250, 180)
     assert app.resize_geom(g, "w", 500, 0, 100, 80) == (300, 100, 100, 200)    # 左边拖过头：右缘不动
     assert app.resize_geom(g, "n", 0, -30, 100, 80) == (100, 70, 300, 230)
+
+
+def test_table():
+    src = ("| 阶段 | 居中 | 右对齐 |\n"
+           "| :--- | :---: | ---: |\n"
+           "| **一** | `a\\|b` | 100 |\n"
+           "二 | 缺列\n"
+           "| 三 | x | y | 多余列 |")
+    b = md.parse(src)
+    assert len(b) == 1 and b[0]["kind"] == "table" and b[0]["line"] == 0
+    assert b[0]["aligns"] == ["l", "c", "r"]
+    assert [md.seg_text(c) for c in b[0]["headers"]] == ["阶段", "居中", "右对齐"]
+    assert b[0]["rows"][0] == [[("一", frozenset({"b"}))], [("a|b", frozenset({"code"}))], [("100", frozenset())]]
+    assert [md.seg_text(c) for c in b[0]["rows"][1]] == ["二", "缺列", ""]
+    assert [md.seg_text(c) for c in b[0]["rows"][2]] == ["三", "x", "y"]
+    assert md.plain(src) == "阶段\t居中\t右对齐\n一\ta|b\t100\n二\t缺列\t\n三\tx\ty"
+
+    no_sep = "| a | b |\n| c | d |"
+    assert [x["kind"] for x in md.parse(no_sep)] == ["p", "p"]
+
+    assert app.calc_col_widths([60, 80, 50], 300, 40) == [60, 80, 50]
+    narrow = app.calc_col_widths([80, 240, 160, 120], 260, 36)
+    assert len(narrow) == 4 and sum(narrow) == 260 and narrow[1] > narrow[0]
+    tiny = app.calc_col_widths([200, 200, 200], 90, 40)
+    assert sum(tiny) == 90 and len(tiny) == 3
 
 
 if __name__ == "__main__":
